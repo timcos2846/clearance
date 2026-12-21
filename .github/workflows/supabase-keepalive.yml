@@ -1,14 +1,16 @@
 # Keeps the free-tier Supabase project "clearance" from pausing for inactivity.
-# Every 3 days it makes two small real requests: an Auth health check and a
-# one-row database query through the REST API. The key below is the public
-# publishable key that already ships in the game page, so nothing secret is here.
-# If the project is paused (DNS gone, 5xx), the run fails and GitHub emails Tim:
-# press Restore in the Supabase dashboard.
+# Supabase wants "a few user requests to the database each day", so this runs
+# three times a day and makes successful database requests: a write through the
+# keepalive_ping() function and a read of the keepalive table (both created by
+# atc-sim/supabase/003_keepalive.sql). The key is the public publishable key
+# that already ships in the game page, so nothing secret is here.
+# Any failure (paused project, missing SQL, 5xx) fails the run and GitHub
+# emails Tim. If paused, press Restore in the Supabase dashboard.
 name: Supabase keep-alive
 
 on:
   schedule:
-    - cron: "17 15 */3 * *"   # 15:17 UTC every third day
+    - cron: "23 1,9,17 * * *"   # three times a day (UTC)
   workflow_dispatch: {}
 
 jobs:
@@ -25,12 +27,18 @@ jobs:
             -H "apikey: $SB_KEY" "$SB_URL/auth/v1/health")
           echo "auth/v1/health -> $code"; head -c 300 /tmp/auth.txt; echo
           [ "$code" = 200 ]
-      - name: Database query
+      - name: Database write (keepalive_ping)
         run: |
-          # Anonymous one-row read. RLS means anon sees no rows (or a permission
-          # error), but Postgres still runs the query, which is the activity we want.
-          code=$(curl -sS -o /tmp/db.txt -w '%{http_code}' --retry 3 --retry-delay 10 \
+          code=$(curl -sS -o /tmp/ping.txt -w '%{http_code}' --retry 3 --retry-delay 10 \
+            -X POST -H "apikey: $SB_KEY" -H "Authorization: Bearer $SB_KEY" \
+            -H "Content-Type: application/json" -d '{}' \
+            "$SB_URL/rest/v1/rpc/keepalive_ping")
+          echo "rpc/keepalive_ping -> $code"; head -c 300 /tmp/ping.txt; echo
+          [ "$code" = 200 ]
+      - name: Database read (keepalive table)
+        run: |
+          code=$(curl -sS -o /tmp/read.txt -w '%{http_code}' --retry 3 --retry-delay 10 \
             -H "apikey: $SB_KEY" -H "Authorization: Bearer $SB_KEY" \
-            "$SB_URL/rest/v1/saves?select=user_id&limit=1")
-          echo "rest/v1/saves -> $code"; head -c 300 /tmp/db.txt; echo
-          case "$code" in 200|401|403) exit 0;; *) exit 1;; esac
+            "$SB_URL/rest/v1/keepalive?select=pinged_at,pings")
+          echo "rest/v1/keepalive -> $code"; head -c 300 /tmp/read.txt; echo
+          [ "$code" = 200 ] && grep -q pinged_at /tmp/read.txt
